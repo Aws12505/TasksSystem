@@ -39,6 +39,9 @@ Route::middleware(['auth:sanctum'])->prefix('work-sessions')->group(function () 
         Route::middleware('role_or_permission:admin|view work session reports')->group(function () {
             Route::get('/reports/overview', [WorkSessionReportController::class, 'overview']);
             Route::get('/reports/by-task', [WorkSessionReportController::class, 'byTask']);
+            Route::get('/reports/unfinished', [WorkSessionReportController::class, 'unfinished']);
+            Route::get('/reports/users/{user}', [WorkSessionReportController::class, 'user'])
+                ->whereNumber('user');
         });
 
         Route::middleware('role_or_permission:admin|export work session reports')->group(function () {

@@ -6,6 +6,7 @@ use App\Models\User;
 use App\Models\WorkSession;
 use App\Models\WorkSessionItem;
 use Carbon\Carbon;
+use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -47,42 +48,8 @@ class WorkSessionReportService
             ->addSelect($this->itemAggregates())
             ->first();
 
-        // Per user
-        $perUserRows = $this->sessionsWithItems($start, $end, $userIds, $includeOpen)
-            ->select('s.user_id')
-            ->selectRaw('COUNT(DISTINCT s.id) AS sessions_count')
-            ->selectRaw('MAX(s.work_date) AS last_work_date')
-            ->addSelect($this->itemAggregates())
-            ->groupBy('s.user_id')
-            ->get();
-
-        $users = $this->loadUsers($perUserRows->pluck('user_id')->all());
-
-        $perUser = $perUserRows
-            ->map(function ($row) use ($users) {
-                $user = $users->get((int) $row->user_id);
-                $done = (int) $row->done;
-                $partial = (int) $row->partial;
-                $total = (int) $row->items_total;
-
-                return [
-                    'user_id' => (int) $row->user_id,
-                    'user_name' => $user?->name ?? 'Unknown',
-                    'avatar_url' => $user?->avatar_url,
-                    'sessions_count' => (int) $row->sessions_count,
-                    'items_total' => $total,
-                    'done' => $done,
-                    'partial' => $partial,
-                    'not_done' => (int) $row->not_done,
-                    'pending' => (int) $row->pending,
-                    'completion_pct' => WorkSession::completionPct($done, $partial, $total),
-                    'estimated_minutes_total' => (int) $row->estimated_minutes_total,
-                    'last_work_date' => $this->dateString($row->last_work_date),
-                ];
-            })
-            ->sortBy('user_name', SORT_NATURAL | SORT_FLAG_CASE)
-            ->values()
-            ->all();
+        $unconfirmed = $this->unconfirmedDays($start, $end, $userIds);
+        $perUser = $this->perUserRows($start, $end, $userIds, $includeOpen, $unconfirmed);
 
         // Daily series
         $daily = $this->sessionsWithItems($start, $end, $userIds, $includeOpen)
@@ -135,6 +102,10 @@ class WorkSessionReportService
             ],
             'per_user' => $perUser,
             'daily' => $daily,
+            'attention' => [
+                'unconfirmed_days' => $this->unconfirmedDaysPayload($unconfirmed),
+                'users_without_sessions' => $this->usersWithoutSessions($start, $end, $userIds),
+            ],
         ];
     }
 
@@ -229,6 +200,109 @@ class WorkSessionReportService
     }
 
     /**
+     * Everything about one user for a date range: the same numbers as their
+     * overview row, plus every day with its items, results and notes.
+     *
+     * Open days are always listed, but only counted in the stats when
+     * $includeOpen is true (as in the monthly PDF).
+     */
+    public function userDetail(User $user, string $start, string $end, bool $includeOpen = false): array
+    {
+        [$start, $end] = $this->normalizeRange($start, $end);
+        $unconfirmed = $this->unconfirmedDays($start, $end, [$user->id]);
+        $row = $this->perUserRows($start, $end, [$user->id], $includeOpen, $unconfirmed)[0] ?? [];
+
+        $stats = [
+            ...$this->emptyStats(),
+            'pending' => 0,
+            'estimated_minutes_total' => 0,
+            'last_work_date' => null,
+            'carried_over_count' => 0,
+            'high_priority_unfinished' => 0,
+            'unconfirmed_days_count' => count($unconfirmed[$user->id] ?? []),
+            ...array_diff_key($row, array_flip(['user_id', 'user_name', 'avatar_url'])),
+        ];
+
+        // Newest day first; timestamps in the same format as the other endpoints
+        $sessions = array_map(function (array $session) {
+            foreach (['started_at', 'confirmed_at', 'reopened_at'] as $field) {
+                $session[$field] = $this->jsonTimestamp($session[$field]);
+            }
+            foreach ($session['items'] as &$item) {
+                $item['completed_at'] = $this->jsonTimestamp($item['completed_at']);
+            }
+            unset($item);
+
+            return $session;
+        }, array_reverse($this->sessionDetails($user, $start, $end)));
+
+        return [
+            'user' => [
+                'id' => $user->id,
+                'name' => $user->name,
+                'email' => $user->email,
+                'avatar_url' => $user->avatar_url,
+            ],
+            'period' => [
+                'start' => $start,
+                'end' => $end,
+                'include_open' => $includeOpen,
+            ],
+            'company_timezone' => config('app.company_timezone', 'UTC'),
+            'stats' => $stats,
+            'sessions' => $sessions,
+        ];
+    }
+
+    /**
+     * Partial and not done items with the reason, newest day first.
+     *
+     * @param  int[]  $userIds  empty = all users
+     * @param  ?string  $outcome  partial|not_done, null = both
+     */
+    public function unfinished(string $start, string $end, array $userIds = [], bool $includeOpen = false, ?string $outcome = null, int $perPage = 50): LengthAwarePaginator
+    {
+        [$start, $end] = $this->normalizeRange($start, $end);
+        $outcomes = $outcome ? [$outcome] : [WorkSessionItem::OUTCOME_PARTIAL, WorkSessionItem::OUTCOME_NOT_DONE];
+
+        return $this->itemsWithSessions($start, $end, $this->normalizeIds($userIds), $includeOpen)
+            ->join('users', 'users.id', '=', 's.user_id')
+            ->leftJoin('tasks', 'tasks.id', '=', 'i.task_id')
+            ->leftJoin('sections', 'sections.id', '=', 'tasks.section_id')
+            ->leftJoin('projects', 'projects.id', '=', 'sections.project_id')
+            ->whereIn('i.outcome', $outcomes)
+            ->orderByDesc('s.work_date')
+            ->orderBy('users.name')
+            ->orderBy('i.sort_order')
+            ->orderBy('i.id')
+            ->select([
+                'i.id', 'i.work_session_id', 'i.task_id', 'i.title', 'i.priority', 'i.estimated_minutes',
+                'i.outcome', 'i.outcome_note', 'i.carried_from_item_id',
+                's.work_date', 's.user_id', 'users.name as user_name',
+                'tasks.name as task_name', 'projects.name as project_name',
+            ])
+            ->selectRaw('EXISTS (SELECT 1 FROM work_session_items AS later WHERE later.carried_from_item_id = i.id) AS moved_to_later_day')
+            ->paginate($perPage)
+            ->through(fn ($row) => [
+                'id' => (int) $row->id,
+                'work_session_id' => (int) $row->work_session_id,
+                'work_date' => $this->dateString($row->work_date),
+                'user_id' => (int) $row->user_id,
+                'user_name' => $row->user_name,
+                'task_id' => $row->task_id !== null ? (int) $row->task_id : null,
+                'task_name' => $row->task_name,
+                'project_name' => $row->project_name,
+                'title' => $row->title,
+                'priority' => $row->priority,
+                'estimated_minutes' => $row->estimated_minutes !== null ? (int) $row->estimated_minutes : null,
+                'outcome' => $row->outcome,
+                'outcome_note' => $row->outcome_note,
+                'carried_over' => $row->carried_from_item_id !== null,
+                'moved_to_later_day' => (bool) $row->moved_to_later_day,
+            ]);
+    }
+
+    /**
      * Per-user stats for a calendar month (confirmed sessions only), keyed by
      * user_id. Every requested id is present (zero-filled when no data).
      *
@@ -280,66 +354,7 @@ class WorkSessionReportService
 
         $stats = $this->monthlyStatsForUsers($year, $month, [$user->id])[$user->id];
 
-        $sessions = DB::table('work_sessions as s')
-            ->where('s.user_id', $user->id)
-            ->whereBetween('s.work_date', [$start, $end])
-            ->orderBy('s.work_date')
-            ->get(['s.id', 's.work_date', 's.status', 's.started_at', 's.confirmed_at', 's.summary_note']);
-
-        $items = DB::table('work_session_items as i')
-            ->join('work_sessions as s', 's.id', '=', 'i.work_session_id')
-            ->leftJoin('tasks', 'tasks.id', '=', 'i.task_id')
-            ->leftJoin('sections', 'sections.id', '=', 'tasks.section_id')
-            ->leftJoin('projects', 'projects.id', '=', 'sections.project_id')
-            ->where('s.user_id', $user->id)
-            ->whereBetween('s.work_date', [$start, $end])
-            ->orderBy('i.work_session_id')
-            ->orderBy('i.sort_order')
-            ->orderBy('i.id')
-            ->get([
-                'i.id', 'i.work_session_id', 'i.task_id', 'i.title', 'i.description', 'i.priority',
-                'i.estimated_minutes', 'i.outcome', 'i.outcome_note', 'i.carried_from_item_id',
-                'tasks.name as task_name', 'projects.name as project_name',
-            ])
-            ->groupBy('work_session_id');
-
-        $sessionList = $sessions->map(function ($session) use ($items) {
-            $sessionItems = collect($items->get($session->id, []))->map(fn ($i) => [
-                'id' => (int) $i->id,
-                'task_id' => $i->task_id !== null ? (int) $i->task_id : null,
-                'task_name' => $i->task_name,
-                'project_name' => $i->project_name,
-                'title' => $i->title,
-                'description' => $i->description,
-                'priority' => $i->priority,
-                'estimated_minutes' => $i->estimated_minutes !== null ? (int) $i->estimated_minutes : null,
-                'outcome' => $i->outcome,
-                'outcome_note' => $i->outcome_note,
-                'carried_over' => $i->carried_from_item_id !== null,
-            ])->values();
-
-            $done = $sessionItems->where('outcome', WorkSessionItem::OUTCOME_DONE)->count();
-            $partial = $sessionItems->where('outcome', WorkSessionItem::OUTCOME_PARTIAL)->count();
-            $notDone = $sessionItems->where('outcome', WorkSessionItem::OUTCOME_NOT_DONE)->count();
-            $pending = $sessionItems->where('outcome', WorkSessionItem::OUTCOME_PENDING)->count();
-
-            return [
-                'id' => (int) $session->id,
-                'work_date' => $this->dateString($session->work_date),
-                'status' => $session->status,
-                'started_at' => $session->started_at,
-                'confirmed_at' => $session->confirmed_at,
-                'summary_note' => $session->summary_note,
-                'items_total' => $sessionItems->count(),
-                'done' => $done,
-                'partial' => $partial,
-                'not_done' => $notDone,
-                'pending' => $pending,
-                'completion_pct' => WorkSession::completionPct($done, $partial, $sessionItems->count()),
-                'estimated_minutes_total' => (int) $sessionItems->sum('estimated_minutes'),
-                'items' => $sessionItems->all(),
-            ];
-        })->values()->all();
+        $sessionList = $this->sessionDetails($user, $start, $end);
 
         return [
             'user' => [
@@ -371,6 +386,185 @@ class WorkSessionReportService
             'not_done' => 0,
             'completion_pct' => null,
         ];
+    }
+
+    // ─── Shared report parts ──────────────────────────────────────────
+
+    /**
+     * One row per user with data, ordered by name.
+     *
+     * @param  array<int, string[]>  $unconfirmed  from unconfirmedDays()
+     */
+    private function perUserRows(string $start, string $end, array $userIds, bool $includeOpen, array $unconfirmed): array
+    {
+        $perUserRows = $this->sessionsWithItems($start, $end, $userIds, $includeOpen)
+            ->select('s.user_id')
+            ->selectRaw('COUNT(DISTINCT s.id) AS sessions_count')
+            ->selectRaw('MAX(s.work_date) AS last_work_date')
+            ->selectRaw('SUM(CASE WHEN i.carried_from_item_id IS NOT NULL THEN 1 ELSE 0 END) AS carried_over_count')
+            ->selectRaw("SUM(CASE WHEN i.priority IN ('high', 'critical') AND i.outcome <> 'done' THEN 1 ELSE 0 END) AS high_priority_unfinished")
+            ->addSelect($this->itemAggregates())
+            ->groupBy('s.user_id')
+            ->get();
+
+        $users = $this->loadUsers($perUserRows->pluck('user_id')->all());
+
+        return $perUserRows
+            ->map(function ($row) use ($users, $unconfirmed) {
+                $user = $users->get((int) $row->user_id);
+                $done = (int) $row->done;
+                $partial = (int) $row->partial;
+                $total = (int) $row->items_total;
+
+                return [
+                    'user_id' => (int) $row->user_id,
+                    'user_name' => $user?->name ?? 'Unknown',
+                    'avatar_url' => $user?->avatar_url,
+                    'sessions_count' => (int) $row->sessions_count,
+                    'items_total' => $total,
+                    'done' => $done,
+                    'partial' => $partial,
+                    'not_done' => (int) $row->not_done,
+                    'pending' => (int) $row->pending,
+                    'completion_pct' => WorkSession::completionPct($done, $partial, $total),
+                    'estimated_minutes_total' => (int) $row->estimated_minutes_total,
+                    'last_work_date' => $this->dateString($row->last_work_date),
+                    'carried_over_count' => (int) $row->carried_over_count,
+                    'high_priority_unfinished' => (int) $row->high_priority_unfinished,
+                    'unconfirmed_days_count' => count($unconfirmed[(int) $row->user_id] ?? []),
+                ];
+            })
+            ->sortBy('user_name', SORT_NATURAL | SORT_FLAG_CASE)
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Past days that were started but never confirmed, by user id. Always
+     * reported, because the totals leave these days out by default.
+     *
+     * @return array<int, string[]>
+     */
+    private function unconfirmedDays(string $start, string $end, array $userIds): array
+    {
+        return DB::table('work_sessions as s')
+            ->where('s.status', WorkSession::STATUS_OPEN)
+            ->whereBetween('s.work_date', [$start, $end])
+            // Today is still in progress
+            ->where('s.work_date', '<', WorkSession::companyToday())
+            ->when($userIds !== [], fn (Builder $query) => $query->whereIn('s.user_id', $userIds))
+            ->orderBy('s.work_date')
+            ->get(['s.user_id', 's.work_date'])
+            ->groupBy('user_id')
+            ->map(fn (Collection $rows) => $rows->map(fn ($row) => $this->dateString($row->work_date))->all())
+            ->all();
+    }
+
+    /** @param  array<int, string[]>  $unconfirmed */
+    private function unconfirmedDaysPayload(array $unconfirmed): array
+    {
+        return $this->loadUsers(array_keys($unconfirmed))
+            ->sortBy('name', SORT_NATURAL | SORT_FLAG_CASE)
+            ->map(fn (User $user) => [
+                'user_id' => $user->id,
+                'user_name' => $user->name,
+                'avatar_url' => $user->avatar_url,
+                'days_count' => count($unconfirmed[$user->id]),
+                'dates' => $unconfirmed[$user->id],
+            ])
+            ->values()
+            ->all();
+    }
+
+    /** Users who did not start a single day (open or confirmed) in the range. */
+    private function usersWithoutSessions(string $start, string $end, array $userIds): array
+    {
+        return User::query()
+            ->when($userIds !== [], fn ($query) => $query->whereIn('id', $userIds))
+            ->whereNotExists(fn (Builder $query) => $query
+                ->selectRaw('1')
+                ->from('work_sessions as s')
+                ->whereColumn('s.user_id', 'users.id')
+                ->whereBetween('s.work_date', [$start, $end]))
+            ->orderBy('name')
+            ->get(['id', 'name', 'avatar_path'])
+            ->map(fn (User $user) => [
+                'user_id' => $user->id,
+                'user_name' => $user->name,
+                'avatar_url' => $user->avatar_url,
+            ])
+            ->all();
+    }
+
+    /** Every session of the user in the range (any status) with its items, oldest first. */
+    private function sessionDetails(User $user, string $start, string $end): array
+    {
+        $sessions = DB::table('work_sessions as s')
+            ->where('s.user_id', $user->id)
+            ->whereBetween('s.work_date', [$start, $end])
+            ->orderBy('s.work_date')
+            ->get(['s.id', 's.work_date', 's.status', 's.started_at', 's.confirmed_at', 's.reopened_at', 's.summary_note']);
+
+        $items = DB::table('work_session_items as i')
+            ->join('work_sessions as s', 's.id', '=', 'i.work_session_id')
+            ->leftJoin('tasks', 'tasks.id', '=', 'i.task_id')
+            ->leftJoin('sections', 'sections.id', '=', 'tasks.section_id')
+            ->leftJoin('projects', 'projects.id', '=', 'sections.project_id')
+            ->leftJoin('work_session_items as origin', 'origin.id', '=', 'i.carried_from_item_id')
+            ->leftJoin('work_sessions as origin_session', 'origin_session.id', '=', 'origin.work_session_id')
+            ->where('s.user_id', $user->id)
+            ->whereBetween('s.work_date', [$start, $end])
+            ->orderBy('i.work_session_id')
+            ->orderBy('i.sort_order')
+            ->orderBy('i.id')
+            ->get([
+                'i.id', 'i.work_session_id', 'i.task_id', 'i.title', 'i.description', 'i.priority',
+                'i.estimated_minutes', 'i.outcome', 'i.outcome_note', 'i.completed_at', 'i.carried_from_item_id',
+                'origin_session.work_date as carried_from_date',
+                'tasks.name as task_name', 'projects.name as project_name',
+            ])
+            ->groupBy('work_session_id');
+
+        return $sessions->map(function ($session) use ($items) {
+            $sessionItems = collect($items->get($session->id, []))->map(fn ($i) => [
+                'id' => (int) $i->id,
+                'task_id' => $i->task_id !== null ? (int) $i->task_id : null,
+                'task_name' => $i->task_name,
+                'project_name' => $i->project_name,
+                'title' => $i->title,
+                'description' => $i->description,
+                'priority' => $i->priority,
+                'estimated_minutes' => $i->estimated_minutes !== null ? (int) $i->estimated_minutes : null,
+                'outcome' => $i->outcome,
+                'outcome_note' => $i->outcome_note,
+                'completed_at' => $i->completed_at,
+                'carried_over' => $i->carried_from_item_id !== null,
+                'carried_from_date' => $this->dateString($i->carried_from_date),
+            ])->values();
+
+            $done = $sessionItems->where('outcome', WorkSessionItem::OUTCOME_DONE)->count();
+            $partial = $sessionItems->where('outcome', WorkSessionItem::OUTCOME_PARTIAL)->count();
+            $notDone = $sessionItems->where('outcome', WorkSessionItem::OUTCOME_NOT_DONE)->count();
+            $pending = $sessionItems->where('outcome', WorkSessionItem::OUTCOME_PENDING)->count();
+
+            return [
+                'id' => (int) $session->id,
+                'work_date' => $this->dateString($session->work_date),
+                'status' => $session->status,
+                'started_at' => $session->started_at,
+                'confirmed_at' => $session->confirmed_at,
+                'reopened_at' => $session->reopened_at,
+                'summary_note' => $session->summary_note,
+                'items_total' => $sessionItems->count(),
+                'done' => $done,
+                'partial' => $partial,
+                'not_done' => $notDone,
+                'pending' => $pending,
+                'completion_pct' => WorkSession::completionPct($done, $partial, $sessionItems->count()),
+                'estimated_minutes_total' => (int) $sessionItems->sum('estimated_minutes'),
+                'items' => $sessionItems->all(),
+            ];
+        })->values()->all();
     }
 
     // ─── Query building ───────────────────────────────────────────────
@@ -497,6 +691,12 @@ class WorkSessionReportService
     private function normalizeIds(array $ids): array
     {
         return array_values(array_unique(array_filter(array_map('intval', $ids), fn ($id) => $id > 0)));
+    }
+
+    /** Raw UTC database timestamp to the JSON format Eloquent uses. */
+    private function jsonTimestamp(?string $value): ?string
+    {
+        return $value === null ? null : Carbon::parse($value, 'UTC')->toJSON();
     }
 
     /** Dates come back as "Y-m-d" (SQLite/MySQL) or "Y-m-d 00:00:00"; keep only the date. */

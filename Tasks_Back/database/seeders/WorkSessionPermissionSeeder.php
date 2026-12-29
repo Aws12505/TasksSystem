@@ -19,7 +19,7 @@ class WorkSessionPermissionSeeder extends Seeder
         'manage work sessions',        // reopen a confirmed session
         'rate work sessions',          // monthly ratings CRUD + averages
         'view work session reports',   // overview + by-task reports
-        'export work session reports', // PDF/zip export
+        'export work session reports', // PDF/zip and CSV export
     ];
 
     public function run(): void

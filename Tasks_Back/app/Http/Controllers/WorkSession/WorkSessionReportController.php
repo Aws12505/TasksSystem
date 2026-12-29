@@ -5,6 +5,7 @@ namespace App\Http\Controllers\WorkSession;
 use App\Exceptions\WorkSessionException;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\WorkSession\ByTaskReportRequest;
+use App\Http\Requests\WorkSession\ExportCsvReportRequest;
 use App\Http\Requests\WorkSession\ExportMonthlyPdfRequest;
 use App\Http\Requests\WorkSession\OverviewReportRequest;
 use App\Http\Requests\WorkSession\UnfinishedReportRequest;
@@ -12,11 +13,14 @@ use App\Http\Requests\WorkSession\UserReportRequest;
 use App\Models\User;
 use App\Models\UserMonthlyRating;
 use App\Services\WorkSession\MonthlyRatingService;
+use App\Services\WorkSession\WorkSessionCsvExport;
 use App\Services\WorkSession\WorkSessionReportService;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Log;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 use ZipArchive;
 
 /**
@@ -121,6 +125,7 @@ class WorkSessionReportController extends Controller
                 $request->boolean('include_open'),
                 $validated['outcome'] ?? null,
                 (int) ($validated['per_page'] ?? 50),
+                Arr::only($validated, ['priority', 'project_id']),
             );
 
             return response()->json([
@@ -140,6 +145,43 @@ class WorkSessionReportController extends Controller
             Log::error('Failed to generate report', ['exception' => $e]);
 
             return response()->json(['success' => false, 'message' => 'Failed to generate report'], 500);
+        }
+    }
+
+    /** GET /work-sessions/admin/reports/export-csv */
+    public function exportCsv(ExportCsvReportRequest $request, WorkSessionCsvExport $csv): StreamedResponse|JsonResponse
+    {
+        try {
+            $validated = $request->validated();
+            $type = $validated['type'] ?? ExportCsvReportRequest::TYPE_DETAILS;
+            $filters = [
+                $validated['start_date'],
+                $validated['end_date'],
+                $validated['user_ids'] ?? [],
+                $request->boolean('include_open'),
+            ];
+
+            // Built before sending, so a failure is still a normal JSON error
+            $file = $type === ExportCsvReportRequest::TYPE_SUMMARY
+                ? $csv->summary(...$filters)
+                : $csv->details(...$filters, itemFilters: Arr::only($validated, ['outcome', 'priority', 'project_id']));
+
+            $name = sprintf(
+                'work-sessions-%s_%s_%s.csv',
+                $type,
+                Carbon::parse($validated['start_date'])->toDateString(),
+                Carbon::parse($validated['end_date'])->toDateString(),
+            );
+
+            return response()->streamDownload(function () use ($file) {
+                rewind($file);
+                fpassthru($file);
+                fclose($file);
+            }, $name, ['Content-Type' => 'text/csv; charset=UTF-8']);
+        } catch (\Throwable $e) {
+            Log::error('Failed to export work session CSV', ['exception' => $e]);
+
+            return response()->json(['success' => false, 'message' => 'Failed to export work session CSV'], 500);
         }
     }
 

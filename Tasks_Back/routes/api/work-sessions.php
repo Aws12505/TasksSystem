@@ -45,6 +45,7 @@ Route::middleware(['auth:sanctum'])->prefix('work-sessions')->group(function () 
         });
 
         Route::middleware('role_or_permission:admin|export work session reports')->group(function () {
+            Route::get('/reports/export-csv', [WorkSessionReportController::class, 'exportCsv']);
             Route::post('/reports/export-pdf', [WorkSessionReportController::class, 'exportPdf']);
         });
 

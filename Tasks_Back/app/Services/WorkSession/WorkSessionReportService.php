@@ -10,6 +10,7 @@ use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\LazyCollection;
 
 /**
  * Aggregated reports over work sessions and their items.
@@ -212,16 +213,7 @@ class WorkSessionReportService
         $unconfirmed = $this->unconfirmedDays($start, $end, [$user->id]);
         $row = $this->perUserRows($start, $end, [$user->id], $includeOpen, $unconfirmed)[0] ?? [];
 
-        $stats = [
-            ...$this->emptyStats(),
-            'pending' => 0,
-            'estimated_minutes_total' => 0,
-            'last_work_date' => null,
-            'carried_over_count' => 0,
-            'high_priority_unfinished' => 0,
-            'unconfirmed_days_count' => count($unconfirmed[$user->id] ?? []),
-            ...array_diff_key($row, array_flip(['user_id', 'user_name', 'avatar_url'])),
-        ];
+        $stats = $this->userStats($row, $unconfirmed[$user->id] ?? []);
 
         // Newest day first; timestamps in the same format as the other endpoints
         $sessions = array_map(function (array $session) {
@@ -259,18 +251,19 @@ class WorkSessionReportService
      *
      * @param  int[]  $userIds  empty = all users
      * @param  ?string  $outcome  partial|not_done, null = both
+     * @param  array{priority?:?string,project_id?:int|string|null}  $itemFilters
      */
-    public function unfinished(string $start, string $end, array $userIds = [], bool $includeOpen = false, ?string $outcome = null, int $perPage = 50): LengthAwarePaginator
+    public function unfinished(string $start, string $end, array $userIds = [], bool $includeOpen = false, ?string $outcome = null, int $perPage = 50, array $itemFilters = []): LengthAwarePaginator
     {
         [$start, $end] = $this->normalizeRange($start, $end);
-        $outcomes = $outcome ? [$outcome] : [WorkSessionItem::OUTCOME_PARTIAL, WorkSessionItem::OUTCOME_NOT_DONE];
 
-        return $this->itemsWithSessions($start, $end, $this->normalizeIds($userIds), $includeOpen)
+        $query = $this->itemsWithSessions($start, $end, $this->normalizeIds($userIds), $includeOpen)
             ->join('users', 'users.id', '=', 's.user_id')
             ->leftJoin('tasks', 'tasks.id', '=', 'i.task_id')
             ->leftJoin('sections', 'sections.id', '=', 'tasks.section_id')
-            ->leftJoin('projects', 'projects.id', '=', 'sections.project_id')
-            ->whereIn('i.outcome', $outcomes)
+            ->leftJoin('projects', 'projects.id', '=', 'sections.project_id');
+
+        return $this->applyItemFilters($query, [...$itemFilters, 'outcome' => $outcome ?? 'unfinished'])
             ->orderByDesc('s.work_date')
             ->orderBy('users.name')
             ->orderBy('i.sort_order')
@@ -300,6 +293,72 @@ class WorkSessionReportService
                 'carried_over' => $row->carried_from_item_id !== null,
                 'moved_to_later_day' => (bool) $row->moved_to_later_day,
             ]);
+    }
+
+    /**
+     * Every day of every user with its items, one row per item, for the CSV
+     * export. Read one by one, so a long range does not fill the memory.
+     *
+     * @param  int[]  $userIds  empty = all users
+     * @param  array{outcome?:?string,priority?:?string,project_id?:int|string|null}  $itemFilters
+     * @return LazyCollection<int, \stdClass>
+     */
+    public function detailRows(string $start, string $end, array $userIds = [], bool $includeOpen = false, array $itemFilters = []): LazyCollection
+    {
+        [$start, $end] = $this->normalizeRange($start, $end);
+
+        $query = $this->sessionsWithItems($start, $end, $this->normalizeIds($userIds), $includeOpen)
+            ->join('users', 'users.id', '=', 's.user_id')
+            ->leftJoin('tasks', 'tasks.id', '=', 'i.task_id')
+            ->leftJoin('sections', 'sections.id', '=', 'tasks.section_id')
+            ->leftJoin('projects', 'projects.id', '=', 'sections.project_id')
+            ->leftJoin('work_session_items as origin', 'origin.id', '=', 'i.carried_from_item_id')
+            ->leftJoin('work_sessions as origin_session', 'origin_session.id', '=', 'origin.work_session_id');
+
+        return $this->applyItemFilters($query, $itemFilters)
+            ->orderBy('users.name')
+            ->orderBy('s.user_id')
+            ->orderBy('s.work_date')
+            ->orderBy('i.sort_order')
+            ->orderBy('i.id')
+            ->select([
+                's.work_date', 's.status', 's.started_at', 's.confirmed_at', 's.summary_note',
+                'users.name as user_name', 'users.email',
+                'i.id as item_id', 'i.title', 'i.description', 'i.priority', 'i.estimated_minutes', 'i.outcome', 'i.outcome_note',
+                'tasks.name as task_name', 'projects.name as project_name',
+                'origin_session.work_date as carried_from_date',
+            ])
+            ->selectRaw('EXISTS (SELECT 1 FROM work_session_items AS later WHERE later.carried_from_item_id = i.id) AS moved_to_later_day')
+            ->cursor();
+    }
+
+    /**
+     * The overview numbers for every user, also those without a counted day.
+     *
+     * @param  int[]  $userIds  empty = all users
+     */
+    public function allUsersSummary(string $start, string $end, array $userIds = [], bool $includeOpen = false): array
+    {
+        [$start, $end] = $this->normalizeRange($start, $end);
+        $userIds = $this->normalizeIds($userIds);
+
+        $unconfirmed = $this->unconfirmedDays($start, $end, $userIds);
+        $rows = array_column($this->perUserRows($start, $end, $userIds, $includeOpen, $unconfirmed), null, 'user_id');
+        $neverStarted = array_flip(array_column($this->usersWithoutSessions($start, $end, $userIds), 'user_id'));
+
+        return User::query()
+            ->when($userIds !== [], fn ($query) => $query->whereIn('id', $userIds))
+            ->get(['id', 'name', 'email'])
+            ->sortBy('name', SORT_NATURAL | SORT_FLAG_CASE)
+            ->map(fn (User $user) => [
+                ...$this->userStats($rows[$user->id] ?? [], $unconfirmed[$user->id] ?? []),
+                'user_name' => $user->name,
+                'email' => $user->email,
+                'started_any_day' => ! isset($neverStarted[$user->id]),
+                'unconfirmed_dates' => $unconfirmed[$user->id] ?? [],
+            ])
+            ->values()
+            ->all();
     }
 
     /**
@@ -437,6 +496,25 @@ class WorkSessionReportService
             ->sortBy('user_name', SORT_NATURAL | SORT_FLAG_CASE)
             ->values()
             ->all();
+    }
+
+    /**
+     * The numbers of a perUserRows() row, zero-filled when the user has none.
+     *
+     * @param  string[]  $unconfirmedDates
+     */
+    private function userStats(array $row, array $unconfirmedDates): array
+    {
+        return [
+            ...$this->emptyStats(),
+            'pending' => 0,
+            'estimated_minutes_total' => 0,
+            'last_work_date' => null,
+            'carried_over_count' => 0,
+            'high_priority_unfinished' => 0,
+            'unconfirmed_days_count' => count($unconfirmedDates),
+            ...array_diff_key($row, array_flip(['user_id', 'user_name', 'avatar_url'])),
+        ];
     }
 
     /**
@@ -600,6 +678,23 @@ class WorkSessionReportService
         }
 
         return $query;
+    }
+
+    /**
+     * Needs the "sections" join for project_id. "unfinished" = partial or not done.
+     *
+     * @param  array{outcome?:?string,priority?:?string,project_id?:int|string|null}  $filters
+     */
+    private function applyItemFilters(Builder $query, array $filters): Builder
+    {
+        $outcome = $filters['outcome'] ?? null;
+
+        return $query
+            ->when($outcome, fn (Builder $query) => $query->whereIn('i.outcome', $outcome === 'unfinished'
+                ? [WorkSessionItem::OUTCOME_PARTIAL, WorkSessionItem::OUTCOME_NOT_DONE]
+                : [$outcome]))
+            ->when($filters['priority'] ?? null, fn (Builder $query, $priority) => $query->where('i.priority', $priority))
+            ->when($filters['project_id'] ?? null, fn (Builder $query, $id) => $query->where('sections.project_id', (int) $id));
     }
 
     /** Item outcome counters, shared by every aggregate query. */

@@ -7,6 +7,8 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\WorkSession\ByTaskReportRequest;
 use App\Http\Requests\WorkSession\ExportMonthlyPdfRequest;
 use App\Http\Requests\WorkSession\OverviewReportRequest;
+use App\Http\Requests\WorkSession\UnfinishedReportRequest;
+use App\Http\Requests\WorkSession\UserReportRequest;
 use App\Models\User;
 use App\Models\UserMonthlyRating;
 use App\Services\WorkSession\MonthlyRatingService;
@@ -76,6 +78,64 @@ class WorkSessionReportController extends Controller
             ]);
         } catch (WorkSessionException $e) {
             return response()->json(['success' => false, 'data' => null, 'message' => $e->getMessage()], 400);
+        } catch (\Throwable $e) {
+            Log::error('Failed to generate report', ['exception' => $e]);
+
+            return response()->json(['success' => false, 'message' => 'Failed to generate report'], 500);
+        }
+    }
+
+    /** GET /work-sessions/admin/reports/users/{user} */
+    public function user(UserReportRequest $request, User $user): JsonResponse
+    {
+        try {
+            $validated = $request->validated();
+
+            return response()->json([
+                'success' => true,
+                'data' => $this->reports->userDetail(
+                    $user,
+                    $validated['start_date'],
+                    $validated['end_date'],
+                    $request->boolean('include_open'),
+                ),
+                'message' => 'User report generated successfully',
+            ]);
+        } catch (\Throwable $e) {
+            Log::error('Failed to generate report', ['exception' => $e]);
+
+            return response()->json(['success' => false, 'message' => 'Failed to generate report'], 500);
+        }
+    }
+
+    /** GET /work-sessions/admin/reports/unfinished */
+    public function unfinished(UnfinishedReportRequest $request): JsonResponse
+    {
+        try {
+            $validated = $request->validated();
+
+            $items = $this->reports->unfinished(
+                $validated['start_date'],
+                $validated['end_date'],
+                $validated['user_ids'] ?? [],
+                $request->boolean('include_open'),
+                $validated['outcome'] ?? null,
+                (int) ($validated['per_page'] ?? 50),
+            );
+
+            return response()->json([
+                'success' => true,
+                'data' => $items->items(),
+                'pagination' => [
+                    'current_page' => $items->currentPage(),
+                    'total' => $items->total(),
+                    'per_page' => $items->perPage(),
+                    'last_page' => $items->lastPage(),
+                    'from' => $items->firstItem(),
+                    'to' => $items->lastItem(),
+                ],
+                'message' => 'Unfinished work report generated successfully',
+            ]);
         } catch (\Throwable $e) {
             Log::error('Failed to generate report', ['exception' => $e]);
 
